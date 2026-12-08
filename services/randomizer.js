@@ -491,13 +491,16 @@ async function pickWithWatchFilter(userId, showPool, targetShowId, options) {
     clearTimeout(timer);
     controller.abort();
   }
-  if (incomplete) {
+  // Missing metadata must not discard an unwatched choice already available.
+  if (incomplete && !pools.some(pool => pool.remaining.length)) {
     return ordinary('Episode data incomplete; ordinary selection used where available.', loaded);
   }
   let candidates = pools.filter(pool => pool.remaining.length);
   const exhausted = !candidates.length && pools.length > 0;
   if (exhausted) candidates = pools.map(pool => ({ ...pool, remaining: pool.eligible }));
-  await report(exhausted ? 'All eligible episodes were watched recently; repeats are allowed.' : null);
+  await report(incomplete
+    ? 'Some episode data is unavailable; choosing an unwatched episode from the available shows.'
+    : exhausted ? 'All eligible episodes were watched recently; repeats are allowed.' : null);
   if (!candidates.length) return null;
   // Keep the draw independent of the order in which metadata requests finish.
   candidates.sort((a, b) => showPool.indexOf(a.show) - showPool.indexOf(b.show));

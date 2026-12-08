@@ -100,3 +100,42 @@ test('production metadata cache reuses metadata but rechecks air dates on each r
     assert.equal(fetches, 1);
   } finally { global.fetch = originalFetch; }
 });
+
+test('unrelated metadata failure cannot discard a known unwatched episode', async () => {
+  for (const mode of ['episode', 'show']) {
+    const metas = {
+      tt1: series('tt1', [[1, 1], [1, 2]]),
+      tt2: null,
+    };
+    const { options, statuses } = fixture({
+      fetchMetaFn: async (_, id) => metas[id],
+      getUserSettingsFn: async () => ({ randomizationMode: mode }),
+    });
+    const result = await pickSmartRandomEpisode('u', shows, null, options);
+    assert.equal(result.episodeId, 'tt1:1:2');
+    assert.match(statuses.at(-1), /unwatched/);
+  }
+});
+
+test('partial metadata selection preserves season/date restrictions and both weighting modes', async () => {
+  const metas = {
+    tt1: series('tt1', [[1, 1]]),
+    tt2: series('tt2', [[1, 1], [2, 1], [1, 2, '2099-01-01']]),
+    tt3: series('tt3', [[1, 1], [1, 2]]),
+    tt4: null,
+  };
+  for (const mode of ['episode', 'show']) {
+    let calls = 0;
+    const { options } = fixture({
+      fetchMetaFn: async (_, id) => metas[id],
+      getShowSettingsMapFn: async () => new Map([['tt2', { enabledSeasons: [1] }]]),
+      getUserSettingsFn: async () => ({ randomizationMode: mode }),
+      rngInt: max => {
+        assert.equal(max, calls++ === 0 ? (mode === 'show' ? 2 : 3) : 2);
+        return calls === 1 ? 1 : 0;
+      },
+    });
+    const result = await pickSmartRandomEpisode('u', Object.keys(metas).map(id => ({ id })), null, options);
+    assert.equal(result.episodeId, 'tt3:1:1');
+  }
+});
