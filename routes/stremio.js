@@ -1,5 +1,6 @@
 const express = require('express');
 const { manifest } = require('../config');
+const { withTimeout } = require('../utils/deadline');
 const { getUserId, getUserShows, hasShow } = require('../services/db');
 const { fetchMeta } = require('../services/cinemeta');
 const { pickSmartRandomEpisode } = require('../services/randomizer');
@@ -10,16 +11,26 @@ const { stremioLimiter } = require('../middleware/rateLimiter');
 
 const router = express.Router();
 
+async function pickRandom(userId, shows, showId = null) {
+  let settings = { watchMode: 'off' };
+  try {
+    settings = await withTimeout(() => require('../services/db').getTrackingSettings(userId), 500);
+  } catch (error) {
+    console.warn('Watch settings unavailable; ordinary selection used');
+  }
+  return pickSmartRandomEpisode(userId, shows, showId, { watchMode: settings.watchMode, watchEpoch: settings.epoch });
+}
+
 // Apply rate limiting to Stremio routes
 router.use(stremioLimiter);
 
-function noEligibleEpisodes(id) {
+function noEligibleEpisodes(id, notice) {
   return {
     meta: {
       id,
       type: 'series',
-      name: 'No eligible episodes',
-      description: 'No episodes are available for this selection. Check your season filters in the add-on settings, or try again later. Episodes with a future air date are excluded.',
+      name: notice ? 'Episode data unavailable' : 'No eligible episodes',
+      description: notice || 'No episodes are available for this selection. Check your season filters in the add-on settings, or try again later. Episodes with a future air date are excluded.',
       videos: [],
     },
   };
@@ -40,7 +51,7 @@ router.get('/catalog/:type/:id.json', asyncHandler(async (req, res) => {
   const { type, id } = req.params;
   const userId = getUserId(req);
 
-  console.log('Catalog request:', type, id, req.query);
+  console.log('Catalog request:', type, id);
 
   if (id === 'random-episode') {
     const items = [];
@@ -123,10 +134,10 @@ router.get('/meta/:type/:id.json', asyncHandler(async (req, res) => {
   // Handle "Random All Shows" action
   if (id === 'random-episode-action') {
     const userShows = await getUserShows(userId);
-    const payload = await pickSmartRandomEpisode(userId, userShows);
+    const payload = await pickRandom(userId, userShows);
     
-    if (!payload) {
-      return res.json(noEligibleEpisodes(id));
+    if (!payload || payload.unavailable) {
+      return res.json(noEligibleEpisodes(id, payload?.notice));
     }
 
     const description = await resolveEpisodeDescription(
@@ -156,10 +167,10 @@ router.get('/meta/:type/:id.json', asyncHandler(async (req, res) => {
     }
 
     const userShows = await getUserShows(userId);
-    const payload = await pickSmartRandomEpisode(userId, userShows, showId);
+    const payload = await pickRandom(userId, userShows, showId);
 
-    if (!payload) {
-      return res.json(noEligibleEpisodes(id));
+    if (!payload || payload.unavailable) {
+      return res.json(noEligibleEpisodes(id, payload?.notice));
     }
 
     const description = await resolveEpisodeDescription(

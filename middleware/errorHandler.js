@@ -49,7 +49,6 @@ function errorHandler(err, req, res, next) {
     statusCode: err.statusCode,
     path: req.path,
     method: req.method,
-    userId: req.query.user || req.query.uid || 'unknown',
     timestamp: new Date().toISOString(),
     stack: process.env.NODE_ENV === 'development' ? err.stack : undefined,
   });

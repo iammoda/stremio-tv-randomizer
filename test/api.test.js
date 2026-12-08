@@ -8,11 +8,15 @@ const { errorHandler } = require('../middleware/errorHandler');
 
 // Exercise the real HTTP routes and validation without connecting to a user's database.
 const settings = new Map();
+let trackingSettings = async () => ({ watchMode: 'off' });
+let randomResult = null;
+let pickOptions;
+mock.method(db, 'getTrackingSettings', (...args) => trackingSettings(...args));
 mock.method(db, 'getUserSettings', async (userId) =>
   settings.get(userId) || { randomizationMode: 'episode' });
 mock.method(db, 'updateUserSettings', async (userId, value) => settings.set(userId, value));
 mock.method(db, 'getUserShows', async () => [{ id: 'tt1234567' }]);
-mock.method(randomizer, 'pickSmartRandomEpisode', async () => null);
+mock.method(randomizer, 'pickSmartRandomEpisode', async (user, shows, target, options) => { pickOptions = options; return randomResult; });
 
 const app = express();
 app.use(express.json());
@@ -84,4 +88,27 @@ test('empty random selections return explanatory Stremio metadata with no episod
     assert.deepEqual(meta.videos, []);
     assert.match(meta.description, /season filters/);
   }
+});
+
+test('tracking-settings timeout keeps ordinary random selection available', async () => {
+  trackingSettings = () => new Promise(() => {});
+  try {
+    const response = await fetch(`${baseUrl}/meta/series/random-episode-action.json?user=slow-settings`);
+    assert.equal(response.status, 200);
+    assert.equal(pickOptions.watchMode, 'off');
+  } finally { trackingSettings = async () => ({ watchMode: 'off' }); }
+});
+test('unavailable metadata recovery produces useful Stremio feedback without videos', async () => {
+  trackingSettings = async () => ({ watchMode: 'avoid', epoch: 7 });
+  randomResult = { unavailable: true, notice: 'Episode data could not be loaded in time. Please try again.' };
+  try {
+    for (const id of ['random-episode-action', 'random-episode-show:tt1234567']) {
+      const response = await fetch(`${baseUrl}/meta/series/${encodeURIComponent(id)}.json?user=slow-meta`);
+      const { meta } = await response.json();
+      assert.equal(meta.name, 'Episode data unavailable');
+      assert.deepEqual(meta.videos, []);
+      assert.match(meta.description, /try again/);
+      assert.deepEqual(pickOptions, { watchMode: 'avoid', watchEpoch: 7 });
+    }
+  } finally { randomResult = null; trackingSettings = async () => ({ watchMode: 'off' }); }
 });

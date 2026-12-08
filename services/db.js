@@ -73,9 +73,8 @@ async function ensureIndexes() {
  * Extract user ID from request
  */
 function getUserId(req) {
-  const userId =
-    (req.query.user || req.query.uid || req.headers['x-user-id'] || '').trim();
-  return userId || null;
+  const value = req.query.user || req.query.uid || req.headers['x-user-id'];
+  return typeof value === 'string' && value.trim().length <= 200 ? value.trim() || null : null;
 }
 
 /**
@@ -320,8 +319,118 @@ async function upsertShowEpisodeStats(showId, stats) {
   return payload;
 }
 
+const WATCH_RETENTION_MS = 30 * 86400000;
+let trackingIndexesPromise;
+
+async function getTrackingCollection() {
+  return (await getDb()).collection('watchTrackingV2');
+}
+
+async function getTrackingSettings(userId) {
+  if (!userId) return { watchMode: 'off', epoch: 0, lastPlayback: null, filterStatus: null };
+  const collection = await getTrackingCollection();
+  const settings = await collection.findOne({ _id: userId }, {
+    maxTimeMS: 500,
+    projection: { recent: 0 },
+  });
+  const active = settings?.expiresAt > new Date();
+  return {
+    watchMode: active && ['verify', 'avoid'].includes(settings?.watchMode) ? settings.watchMode : 'off',
+    epoch: settings?.epoch || 0,
+    lastPlayback: active ? settings?.lastPlayback || null : null,
+    filterStatus: active ? settings?.filterStatus || null : null,
+  };
+}
+
+async function setTrackingMode(userId, watchMode, expectedEpoch) {
+  if (!userId) throw new Error('Missing user key');
+  if (!['off', 'verify', 'avoid'].includes(watchMode)) throw new Error('Invalid watch mode');
+  if (watchMode !== 'off' && (!Number.isSafeInteger(expectedEpoch) || expectedEpoch < 0)) return false;
+  const collection = await getTrackingCollection();
+  // Tracking maintenance cannot prevent ordinary addon requests from using getDb().
+  if (watchMode !== 'off' && !trackingIndexesPromise) {
+    trackingIndexesPromise = collection.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 })
+      .catch(error => { trackingIndexesPromise = null; throw error; });
+  }
+  if (watchMode !== 'off') await trackingIndexesPromise;
+  const now = new Date();
+  const update = {
+    $set: { watchMode, expiresAt: new Date(now.getTime() + WATCH_RETENTION_MS) },
+    $inc: { epoch: 1 },
+    $unset: { lastPlayback: '', filterStatus: '' },
+  };
+  if (watchMode === 'off') update.$set.recent = [];
+  const filter = { _id: userId };
+  if (watchMode !== 'off') {
+    if (expectedEpoch === 0) filter.$or = [{ epoch: 0 }, { epoch: { $exists: false } }];
+    else filter.epoch = expectedEpoch;
+  }
+  try {
+    const result = await collection.updateOne(filter, update, {
+      upsert: watchMode === 'off' || expectedEpoch === 0, maxTimeMS: 1000,
+    });
+    return result.matchedCount > 0 || result.upsertedCount > 0;
+  } catch (error) {
+    if (error.code === 11000) return false; // An opt-out or another settings save won the race.
+    throw error;
+  }
+}
+
+async function savePlayback(userId, event, epoch) {
+  if (!userId) return false;
+  const collection = await getTrackingCollection();
+  const now = new Date();
+  const recent = {
+    $filter: {
+      input: { $ifNull: ['$recent', []] }, as: 'watch',
+      cond: { $and: [
+        { $gt: ['$$watch.watchedAt', new Date(now.getTime() - WATCH_RETENTION_MS)] },
+        ...(event.completed ? [{ $ne: ['$$watch.episodeId', event.episodeId] }] : []),
+      ] },
+    },
+  };
+  // One atomic write guards both history and diagnostics against opt-out and stale events.
+  const result = await collection.updateOne(
+    { _id: userId, epoch, watchMode: { $in: ['verify', 'avoid'] }, expiresAt: { $gt: now } },
+    [{ $set: {
+      lastPlayback: { $literal: { ...event, receivedAt: now } },
+      expiresAt: new Date(now.getTime() + WATCH_RETENTION_MS),
+      recent: event.completed
+        ? { $slice: [{ $concatArrays: [recent, [{ episodeId: event.episodeId, watchedAt: now }]] }, -10000] }
+        : recent,
+    } }],
+    { maxTimeMS: 1000 },
+  );
+  return result.matchedCount > 0;
+}
+
+async function getRecentWatches(userId, since, epoch) {
+  if (!userId) return [];
+  const collection = await getTrackingCollection();
+  const settings = await collection.findOne(
+    { _id: userId, epoch, watchMode: 'avoid', expiresAt: { $gt: new Date() } },
+    { projection: { recent: 1 }, maxTimeMS: 500 },
+  );
+  return (settings?.recent || []).filter(watch => watch.watchedAt > since);
+}
+
+async function setFilterStatus(userId, message, epoch) {
+  if (!userId) return;
+  const collection = await getTrackingCollection();
+  await collection.updateOne(
+    { _id: userId, epoch, watchMode: 'avoid', expiresAt: { $gt: new Date() } },
+    { $set: { filterStatus: message } },
+    { maxTimeMS: 250 },
+  );
+}
+
 module.exports = {
   getDb,
+  getTrackingSettings,
+  setTrackingMode,
+  savePlayback,
+  getRecentWatches,
+  setFilterStatus,
   getUserId,
   ensureIndexes,
   getUserSettings,

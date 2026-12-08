@@ -7,6 +7,8 @@ const stremioRouter = require('./stremio');
  * Register all routes on the Express app
  */
 function registerRoutes(app) {
+  app.use('/tracking', require('./tracking').router);
+
   // API routes
   app.use('/api', apiRouter);
 

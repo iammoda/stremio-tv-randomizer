@@ -5,10 +5,13 @@ const {
   getShowSettings,
   getShowSettingsMap,
   getUserSettings,
+  getRecentWatches,
+  setFilterStatus,
   getShowEpisodeStats,
   getShowEpisodeStatsMap,
   upsertShowEpisodeStats,
 } = require('./db');
+const { withTimeout } = require('../utils/deadline');
 const { normalizeEpisode } = require('../utils/episode');
 
 const SHOW_STATS_TTL_MS = 24 * 60 * 60 * 1000;
@@ -35,6 +38,8 @@ function getDependencies(options = {}) {
       options.getShowEpisodeStatsMapFn || getShowEpisodeStatsMap,
     upsertShowEpisodeStatsFn:
       options.upsertShowEpisodeStatsFn || upsertShowEpisodeStats,
+    getRecentWatchesFn: options.getRecentWatchesFn || getRecentWatches,
+    setFilterStatusFn: options.setFilterStatusFn || setFilterStatus,
     rngInt: options.rngInt || defaultRandomInt,
     nowFn: options.nowFn || defaultNow,
     statsTtlMs: Number.isFinite(options.statsTtlMs)
@@ -379,6 +384,136 @@ async function pickAcrossAllShows(userId, showPool, options = {}) {
   return null;
 }
 
+const watchMetaCache = new Map();
+
+async function loadWatchMetadata(showId, deps, options, signal, remainingMs) {
+  const cached = options.fetchMetaFn ? null : watchMetaCache.get(showId);
+  if (cached && cached.expires > Date.now()) return cached.meta;
+  try {
+    const meta = await withTimeout(async () => {
+      if (options.fetchMetaFn) return deps.fetchMetaFn('series', showId, { signal });
+      const fetchFn = global.fetch || require('node-fetch');
+      const response = await fetchFn(
+        require('../config').CINEMETA_URL + '/meta/series/' + showId + '.json', { signal },
+      );
+      return response.ok ? response.json() : null;
+    }, remainingMs);
+    if (signal.aborted || !meta?.meta) return null;
+    if (!options.fetchMetaFn) {
+      if (watchMetaCache.size >= 200) watchMetaCache.delete(watchMetaCache.keys().next().value);
+      watchMetaCache.set(showId, { meta, expires: Date.now() + 5 * 60 * 1000 });
+    }
+    return meta;
+  } catch (error) {
+    return null;
+  }
+}
+
+async function pickWithWatchFilter(userId, showPool, targetShowId, options) {
+  const deps = getDependencies(options);
+  const now = deps.nowFn();
+  async function report(message) {
+    try {
+      await withTimeout(() => deps.setFilterStatusFn(userId, message, options.watchEpoch), 250);
+    } catch (error) {
+      // Status reporting is optional, including during a database outage.
+    }
+  }
+  async function ordinary(message, loaded = null) {
+    await report(message);
+    if (!loaded) {
+      return pickSmartRandomEpisode(userId, showPool, targetShowId, { ...options, watchMode: 'off' });
+    }
+    // Recovery has its own small shared budget. Never restart an unbounded batch.
+    const recoveryBudget = options.watchRecoveryTimeoutMs ?? 1000;
+    const recoveryDeadline = Date.now() + recoveryBudget;
+    const recoveryController = new AbortController();
+    const recoveryTimer = setTimeout(() => recoveryController.abort(), recoveryBudget);
+    let payload;
+    try {
+      payload = await pickSmartRandomEpisode(userId, showPool, targetShowId, {
+        ...options, watchMode: 'off',
+        fetchMetaFn: async (type, id) => {
+          if (loaded.get(id)) return loaded.get(id);
+          const remaining = recoveryDeadline - Date.now();
+          if (remaining <= 0) return null;
+          return loadWatchMetadata(id, deps, options, recoveryController.signal, remaining);
+        },
+      });
+    } finally {
+      clearTimeout(recoveryTimer);
+      recoveryController.abort();
+    }
+    return payload || {
+      unavailable: true,
+      notice: 'Episode data could not be loaded in time. Please try again. Your season settings and shows are saved.',
+    };
+  }
+  let recent;
+  try {
+    recent = await withTimeout(
+      () => deps.getRecentWatchesFn(userId, new Date(now.getTime() - 30 * 86400000), options.watchEpoch),
+      options.historyTimeoutMs ?? 750,
+    );
+  } catch (error) {
+    return ordinary('Recent-watch history unavailable; ordinary selection used.');
+  }
+  const watchedIds = new Set(recent.map(row => row.episodeId));
+  if (watchedIds.size === 0) return ordinary(null);
+  const settingsMap = await deps.getShowSettingsMapFn(userId, showPool.map(show => show.id));
+  const settings = targetShowId ? {} : await deps.getUserSettingsFn(userId);
+  const pools = [];
+  const loaded = new Map();
+  let incomplete = false;
+  const controller = new AbortController();
+  // The entire collection shares one deadline, rather than waiting per show batch.
+  const budget = options.watchMetadataTimeoutMs ?? 3000;
+  const deadline = Date.now() + budget;
+  const timer = setTimeout(() => controller.abort(), budget);
+  try {
+    await mapWithConcurrency(showPool, SHOW_STATS_BUILD_CONCURRENCY, async show => {
+      const remaining = deadline - Date.now();
+      if (controller.signal.aborted || remaining <= 0) {
+        incomplete = true;
+        return;
+      }
+      const meta = await loadWatchMetadata(show.id, deps, options, controller.signal, remaining);
+      loaded.set(show.id, meta);
+      if (!meta?.meta) {
+        incomplete = true;
+        return;
+      }
+      const eligible = getEligibleEpisodesForShow(
+        buildEpisodeInventory(meta, now), settingsMap.get(show.id)?.enabledSeasons || [],
+      );
+      if (eligible.length) pools.push({
+        show, meta, eligible, remaining: eligible.filter(item => !watchedIds.has(item.id)),
+      });
+    });
+  } finally {
+    clearTimeout(timer);
+    controller.abort();
+  }
+  if (incomplete) {
+    return ordinary('Episode data incomplete; ordinary selection used where available.', loaded);
+  }
+  let candidates = pools.filter(pool => pool.remaining.length);
+  const exhausted = !candidates.length && pools.length > 0;
+  if (exhausted) candidates = pools.map(pool => ({ ...pool, remaining: pool.eligible }));
+  await report(exhausted ? 'All eligible episodes were watched recently; repeats are allowed.' : null);
+  if (!candidates.length) return null;
+  // Keep the draw independent of the order in which metadata requests finish.
+  candidates.sort((a, b) => showPool.indexOf(a.show) - showPool.indexOf(b.show));
+  const chosen = settings.randomizationMode === 'show'
+    ? candidates[deps.rngInt(candidates.length)]
+    : pickWeightedShow(candidates.map(pool => ({ ...pool, eligibleCount: pool.remaining.length })), deps.rngInt);
+  const picked = pickEpisodeFromEligibleEpisodes(chosen.remaining, deps.rngInt);
+  return {
+    seriesMeta: chosen.meta, episodeId: picked.id, season: picked.season,
+    episode: picked.episode, video: picked.video, show: chosen.show,
+  };
+}
+
 /**
  * Pick a random episode from the user's shows
  */
@@ -390,6 +525,10 @@ async function pickSmartRandomEpisode(userId, userShows, targetShowId = null, op
     : userShows;
 
   if (showPool.length === 0) return null;
+
+  if (options.watchMode === 'avoid') {
+    return pickWithWatchFilter(userId, showPool, targetShowId, options);
+  }
 
   if (targetShowId) {
     return pickEpisodeFromShow(userId, showPool[0], options);

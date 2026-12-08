@@ -69,6 +69,21 @@ router.put('/settings',
   })
 );
 
+router.get('/tracking', validateUserId, handleValidationErrors, asyncHandler(async (req, res) => {
+  if (!getUserId(req)) return res.status(400).json({ error: 'Missing user key' });
+  res.set('Cache-Control', 'no-store');
+  res.json(await require('../services/db').getTrackingSettings(getUserId(req)));
+}));
+router.put('/tracking', validateUserId, handleValidationErrors, asyncHandler(async (req, res) => {
+  if (!getUserId(req)) return res.status(400).json({ error: 'Missing user key' });
+  const { watchMode, epoch } = req.body;
+  if (!['off', 'verify', 'avoid'].includes(watchMode)) return res.status(400).json({ error: 'Invalid watch mode' });
+  if (watchMode !== 'off' && (!Number.isSafeInteger(epoch) || epoch < 0)) return res.status(400).json({ error: 'Refresh tracking settings before enabling' });
+  const saved = await require('../services/db').setTrackingMode(getUserId(req), watchMode, epoch);
+  if (!saved) return res.status(409).json({ error: 'Tracking settings changed. Refresh and try again.' });
+  res.json({ success: true, ...await require('../services/db').getTrackingSettings(getUserId(req)) });
+}));
+
 /**
  * Search for TV shows
  */

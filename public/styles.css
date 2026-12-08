@@ -138,7 +138,8 @@ section {
 }
 
 .setting-select:focus-visible,
-.randomization-section button:focus-visible {
+.randomization-section button:focus-visible,
+#trackingInstall:focus-visible {
   outline: 2px solid var(--accent-hover);
   outline-offset: 3px;
 }
@@ -995,4 +996,10 @@ section {
     width: 100%;
     justify-content: center;
   }
+}
+
+#trackingInstall {
+  max-width: 100%;
+  text-align: center;
+  text-decoration: none;
 }

@@ -7,6 +7,7 @@ A Stremio addon that lets you add your favorite TV shows and automatically play 
 - **Add TV Shows**: Search and add TV shows to your personal collection
 - **Random Episode Playback**: Click "Random Episode" to instantly play a random episode from any show in your list
 - **Selection Modes**: Give every episode equal odds (default), or give every eligible show equal odds
+- **Optional Recent-Repeat Avoidance**: Verify playback tracking before avoiding qualifying episodes from the last 30 days
 - **Episode Eligibility**: Exclude known future air dates and respect your selected seasons
 - **Auto-Play Support**: Episodes can continue automatically when finished (via Torrentio/GDrive)
 - **Persistent Storage**: Your show list is saved locally and persists between sessions
@@ -14,6 +15,24 @@ A Stremio addon that lets you add your favorite TV shows and automatically play 
 - **Search & Filter**: Search through your added shows
 - **Pagination**: Shows are displayed in groups of 4 with "Show More" and "Show All" options
 - **150 Show Limit**: Maximum of 150 shows can be added (configurable)
+
+## Optional recent-repeat avoidance
+
+The default is **Off**. In **My Shows → Recently watched episodes**:
+
+1. Choose **Verify tracking**, then install **Watch Tracking** using the companion link. Stremio asks for permission to share playback activity. The existing randomizer installation stays in place.
+2. Play a show from your collection, stop playback, then refresh tracking status. Confirm the canonical episode and progress match what you played. Verify mode records qualifying reports while keeping ordinary random picks.
+3. Once reporting works on your client, choose **Avoid recent repeats**. A valid `stop` report at 90% or later qualifies that episode for a 30-day cooldown. This progress signal can also reflect seeking; it does not prove every minute was watched.
+
+Season filters and air-date eligibility apply first. Both probability modes use the remaining eligible episodes. If the entire eligible pool was watched recently, repeats are allowed and the status explains why. A history outage falls back to ordinary selection; metadata collection and its recovery have bounded deadlines, with a retry message if no episode can be loaded.
+
+The companion receives IMDb series playback events; the service saves only valid reports for shows in your collection while tracking is enabled. The same user key shares preferences and history across devices, so keep the key private. Tracking is isolated from legacy history. Opening metadata or requesting subtitles never marks an episode as watched. Earlier playback history is not imported or replayed.
+
+Choosing **Off** stops saving reports and filtering, clears recorded history and diagnostics, and rejects reports or enable requests from an older settings version. Remove the companion in Stremio to stop sending events. Tracking returns to Off after 30 days without valid playback reports; expired records are scheduled for database removal. At most 10,000 recent episode entries are kept per key.
+
+Client support and consent are required. If Verify tracking receives no reports, keep repeat avoidance off until that client is checked. Real playback, consent denial, canonical episode handoff, and external-player behavior still require validation in the intended Stremio clients before rollout.
+
+Run `npm test` for the regression suite. The database integration test is skipped by default; set `TRACKING_TEST_MONGO_URI` to an explicitly disposable local MongoDB URI (`mongodb://127.0.0.1:...`) to run it. It creates and deletes a uniquely named test database and never uses the application's configured account.
 
 ## Installation
 
