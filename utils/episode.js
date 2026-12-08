@@ -1,3 +1,11 @@
+// Unknown dates stay eligible; use the first parseable supplied release date.
+function getEpisodeReleaseTime(video) {
+  return [video?.released, video?.firstAired]
+    .filter(value => typeof value === 'string' && value.trim())
+    .map(value => Date.parse(value))
+    .find(Number.isFinite);
+}
+
 /**
  * Parse an episode ID string into components
  * Format: "tt1234567:1:5" -> { showId: "tt1234567", season: 1, episode: 5 }
@@ -132,6 +140,7 @@ function buildEpisodeMeta(seriesMeta, episodeId, season, episode, video, descrip
 }
 
 module.exports = {
+  getEpisodeReleaseTime,
   parseEpisodeId,
   formatEpisodeLabel,
   getSeasonEpisodeFromVideo,

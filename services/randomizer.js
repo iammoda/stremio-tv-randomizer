@@ -12,7 +12,7 @@ const {
   upsertShowEpisodeStats,
 } = require('./db');
 const { withTimeout } = require('../utils/deadline');
-const { normalizeEpisode } = require('../utils/episode');
+const { normalizeEpisode, getEpisodeReleaseTime } = require('../utils/episode');
 
 const SHOW_STATS_TTL_MS = 24 * 60 * 60 * 1000;
 const SHOW_STATS_BUILD_CONCURRENCY = 5;
@@ -83,10 +83,7 @@ function buildEpisodeInventory(seriesMeta, now = defaultNow()) {
   const candidates = streamable.length > 0 ? streamable : deduped;
   let nextReleaseAt = null;
   const episodes = candidates.filter(({ video }) => {
-    const releaseTime = [video?.released, video?.firstAired]
-      .filter((value) => typeof value === 'string' && value.trim())
-      .map((value) => Date.parse(value))
-      .find(Number.isFinite);
+    const releaseTime = getEpisodeReleaseTime(video);
     // Unknown dates remain eligible; only a known future date excludes an episode.
     if (releaseTime === undefined || releaseTime <= now.getTime()) return true;
     if (nextReleaseAt === null || releaseTime < nextReleaseAt.getTime()) {

@@ -337,8 +337,10 @@ async function getTrackingSettings(userId) {
   return {
     watchMode: active && ['verify', 'avoid'].includes(settings?.watchMode) ? settings.watchMode : 'off',
     epoch: settings?.epoch || 0,
+    historyRevision: settings?.historyRevision || 0,
     lastPlayback: active ? settings?.lastPlayback || null : null,
     filterStatus: active ? settings?.filterStatus || null : null,
+    lastLibrary: active ? settings?.lastLibrary || null : null,
   };
 }
 
@@ -357,7 +359,7 @@ async function setTrackingMode(userId, watchMode, expectedEpoch) {
   const update = {
     $set: { watchMode, expiresAt: new Date(now.getTime() + WATCH_RETENTION_MS) },
     $inc: { epoch: 1 },
-    $unset: { lastPlayback: '', filterStatus: '' },
+    $unset: { lastPlayback: '', lastLibrary: '', filterStatus: '' },
   };
   if (watchMode === 'off') update.$set.recent = [];
   const filter = { _id: userId };
@@ -394,6 +396,7 @@ async function savePlayback(userId, event, epoch) {
     { _id: userId, epoch, watchMode: { $in: ['verify', 'avoid'] }, expiresAt: { $gt: now } },
     [{ $set: {
       lastPlayback: { $literal: { ...event, receivedAt: now } },
+      historyRevision: { $add: [{ $ifNull: ['$historyRevision', 0] }, event.completed ? 1 : 0] },
       expiresAt: new Date(now.getTime() + WATCH_RETENTION_MS),
       recent: event.completed
         ? { $slice: [{ $concatArrays: [recent, [{ episodeId: event.episodeId, watchedAt: now }]] }, -10000] }
@@ -402,6 +405,64 @@ async function savePlayback(userId, event, epoch) {
     { maxTimeMS: 1000 },
   );
   return result.matchedCount > 0;
+}
+
+async function saveLibraryEvent(userId, event, epoch, expectedRevision) {
+  if (!userId) return false;
+  const collection = await getTrackingCollection();
+  const now = new Date();
+  const episodeIds = event.episodeIds || [];
+  const filter = { _id: userId, epoch, watchMode: { $in: ['verify', 'avoid'] }, expiresAt: { $gt: now } };
+  if (event.wholeShow && event.action === 'watched') {
+    // Metadata expansion must not overwrite a newer watched/unwatched report.
+    if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0) return false;
+    if (expectedRevision === 0) filter.$or = [{ historyRevision: 0 }, { historyRevision: { $exists: false } }];
+    else filter.historyRevision = expectedRevision;
+  }
+  const recent = {
+    $filter: {
+      input: { $ifNull: ['$recent', []] }, as: 'watch',
+      cond: { $and: [
+        { $gt: ['$$watch.watchedAt', new Date(now.getTime() - WATCH_RETENTION_MS)] },
+        event.wholeShow && event.action === 'unwatched'
+          ? { $ne: [{ $arrayElemAt: [{ $split: ['$$watch.episodeId', ':'] }, 0] }, event.showId] }
+          : { $not: [{ $in: ['$$watch.episodeId', episodeIds] }] },
+      ] },
+    },
+  };
+  const result = await collection.updateOne(
+    filter,
+    [{ $set: {
+      historyRevision: { $add: [{ $ifNull: ['$historyRevision', 0] }, 1] },
+      recent: event.action === 'watched'
+        ? { $slice: [{ $concatArrays: [recent, episodeIds.map(episodeId => ({ episodeId, watchedAt: now }))] }, -10000] }
+        : recent,
+      lastLibrary: { $literal: {
+        showId: event.showId, action: event.action, wholeShow: event.wholeShow,
+        episodeCount: episodeIds.length, episodeId: episodeIds.length === 1 ? episodeIds[0] : null, receivedAt: now,
+      } },
+      filterStatus: null,
+      expiresAt: new Date(now.getTime() + WATCH_RETENTION_MS),
+    } }],
+    { maxTimeMS: 1000 },
+  );
+  return result.matchedCount > 0;
+}
+
+async function recordLibraryError(userId, event, epoch, revision) {
+  const collection = await getTrackingCollection();
+  // Late errors must not replace newer activity or survive opt-out.
+  const version = revision === 0
+    ? { $or: [{ historyRevision: 0 }, { historyRevision: { $exists: false } }] }
+    : { historyRevision: revision };
+  await collection.updateOne(
+    { _id: userId, epoch, ...version, watchMode: { $in: ['verify', 'avoid'] }, expiresAt: { $gt: new Date() } },
+    { $set: { lastLibrary: { showId: event.showId, action: event.action,
+      error: event.action === 'unwatched'
+        ? 'Could not save this mark. To retry unwatched, mark it watched, then unwatched again.'
+        : 'Could not save this mark. To retry watched, mark it unwatched, then watched again.', receivedAt: new Date() } } },
+    { maxTimeMS: 250 },
+  );
 }
 
 async function getRecentWatches(userId, since, epoch) {
@@ -429,6 +490,8 @@ module.exports = {
   getTrackingSettings,
   setTrackingMode,
   savePlayback,
+  saveLibraryEvent,
+  recordLibraryError,
   getRecentWatches,
   setFilterStatus,
   getUserId,

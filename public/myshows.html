@@ -200,10 +200,10 @@
           <option value="verify">Verify tracking — keep ordinary picks</option>
           <option value="avoid">Avoid recent repeats</option>
         </select>
-        <p id="watchHint" class="hint">Start with Verify tracking and install the companion addon below. An episode qualifies after stopping at 90% or later. Qualifying episodes are avoided for 30 days. If all eligible episodes were watched recently, repeats are allowed.</p>
-        <p class="hint">Stremio shares series playback events; only reports for shows in your collection are saved. Your user key shares tracking across devices. Choosing Off stops recording and filtering. Remove the companion in Stremio to stop sending playback events. History clears when you choose Off. After 30 days without a valid playback report, tracking returns to Off.</p>
+        <p id="watchHint" class="hint">Start with Verify tracking and install the companion addon below. An episode qualifies after stopping at 90% or later, or when you mark it watched in Stremio. Marking it unwatched removes its cooldown. Qualifying episodes are avoided for 30 days. If all eligible episodes were watched recently, repeats are allowed.</p>
+        <p class="hint">Stremio shares series playback and manual watched changes; only reports for shows in your collection are saved. Your user key shares tracking across devices. Choosing Off stops recording and filtering. Remove the companion in Stremio to stop sending playback events. History clears when you choose Off. After 30 days without valid playback or manual watch activity, tracking returns to Off.</p>
         <a id="trackingInstall" class="btn btn-primary" href="#">Install Watch Tracking in Stremio</a>
-        <p class="hint">Or copy this URL into Stremio. Installation asks for permission to share playback activity.</p>
+        <p class="hint">Or copy this URL into Stremio. Version 1.1.0 adds manual watched changes. Upgrade or reinstall Watch Tracking if already installed. Stremio may ask for permission to share watch activity.</p>
         <code id="trackingUrl" style="display:block;overflow-wrap:anywhere"></code>
         <p id="watchStatus" class="setting-status" role="status">Loading tracking settings...</p>
         <button type="button" class="btn btn-secondary" onclick="loadWatchSettings()">Refresh tracking status</button>
@@ -415,14 +415,19 @@
 
       function renderWatchStatus(settings) {
         const event = settings.lastPlayback;
+        const manual = settings.lastLibrary;
         const details = event
           ? 'Last report: ' + event.episodeId + ' — ' + event.action + ', ' +
             Math.floor(event.currentTime / event.duration * 100) + '%.' +
             (event.completed ? ' Qualified as watched.' : ' Not qualified as watched.')
-          : 'No playback report received. Test playback, then refresh.';
+          : (manual ? '' : 'No playback report received. Test playback or mark an episode watched, then refresh.');
+        const manualDetails = manual?.error ? 'Manual mark: ' + manual.showId + ' — ' + manual.error : manual
+          ? 'Manual mark: ' + (manual.episodeId || manual.showId) + ' — ' + manual.action +
+            (manual.wholeShow && manual.action === 'unwatched' ? ' (whole show).' : ' (' + manual.episodeCount + (manual.episodeCount === 1 ? ' episode).' : ' episodes).'))
+          : 'No manual watched changes received.';
         document.getElementById('watchStatus').textContent =
           settings.watchMode === 'off' ? 'Tracking and repeat avoidance are off.' :
-          details + (settings.filterStatus ? ' ' + settings.filterStatus : '');
+          [details, manualDetails].filter(Boolean).join(' ') + (settings.filterStatus ? ' ' + settings.filterStatus : '');
       }
 
       async function trackingRequest(options = {}) {
